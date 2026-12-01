@@ -1,0 +1,86 @@
+# Codemagic CI —— 构建 wloc 未签名 IPA
+
+workflows:
+  unsigned-ipa:
+    name: wloc Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: "27.1"
+      vars:
+        XCODE_PROJECT: "RoamControl.xcodeproj"
+        XCODE_SCHEME: "RoamControl"
+    scripts:
+      - name: 打印工具链与可用 scheme
+        script: |
+          set -e
+          xcodebuild -version
+          xcodebuild -list -project "$XCODE_PROJECT"
+
+      - name: 编译 Rust 配对引擎（RoamPairingFFI）
+        script: |
+          set -e
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rm -rf Frameworks/RoamPairingFFI.xcframework
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          zsh scripts/build-pairing-engine.sh
+          test -d Frameworks/RoamPairingFFI.xcframework
+
+      - name: 构建未签名 Release 归档
+        script: |
+          set -e
+          xcodebuild clean archive \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/wloc.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            ROAMCONTROL_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: 打包未签名 IPA（标准版 + 隧道版）
+        script: |
+          set -e
+          APP_PATH="$CM_BUILD_DIR/wloc.xcarchive/Products/Applications/RoamControl.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "未找到 .app：$APP_PATH" >&2
+            ls -R "$CM_BUILD_DIR/wloc.xcarchive/Products" || true
+            exit 1
+          fi
+
+          pack() {
+            local out="$1" strip_tunnel="$2"
+            local work="$CM_BUILD_DIR/ipa_$(basename "$out" .ipa)"
+            rm -rf "$work" && mkdir -p "$work/Payload"
+            cp -R "$APP_PATH" "$work/Payload/"
+            if [ "$strip_tunnel" = "yes" ]; then
+              rm -rf "$work/Payload/RoamControl.app/PlugIns/WlocTunnel.appex"
+            fi
+            (cd "$work" && zip -qry "$CM_BUILD_DIR/$out" Payload)
+            ls -lh "$CM_BUILD_DIR/$out"
+          }
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
+          VER="${VERSION}-${BUILD}"
+          echo "版本：$VER"
+
+          STD_IPA="wloc-standard-${VER}.ipa"
+          TUNNEL_IPA="wloc-tunnel-${VER}.ipa"
+          pack "$STD_IPA" yes
+          pack "$TUNNEL_IPA" no
+
+          echo "STD_IPA=$CM_BUILD_DIR/$STD_IPA" >> "$CM_ENV"
+          echo "TUNNEL_IPA=$CM_BUILD_DIR/$TUNNEL_IPA" >> "$CM_ENV"
+    artifacts:
+      - $CM_BUILD_DIR/*.ipa
+      - /tmp/xcodebuild_logs/*.log
